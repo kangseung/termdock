@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
+#include <QModelIndex>
 #include <QSet>
 #include <QTimer>
 #include <QVector>
@@ -8,6 +10,7 @@
 
 #include "ssh/SftpWorker.h"
 
+class QAction;
 class QLabel;
 class QLineEdit;
 class QTreeView;
@@ -42,6 +45,7 @@ protected:
 private:
     void setupUi();
     void showContextMenu(const QPoint &pos);
+    void showHeaderMenu(const QPoint &pos);
     void refreshCurrent();
     void makeDirectory();
     void makeFile();
@@ -52,6 +56,14 @@ private:
     void openSelection();
     void copyRemotePath();
     void updatePathLabel();
+    // 表头：排序、列宽、列的显隐
+    void applyHeaderDefaults();
+    void applyAutoColumnWidths();
+    // 多选：只取列 0 的行，并去掉“祖先目录也被选中”的重复项
+    QModelIndexList selectedRows() const;
+    // 批量下载的总进度/取消；进度按 id 聚合，单个文件的进度照旧直显
+    void updateTransferStatus();
+    void cancelDownloads();
     // 地址栏：回车跳转（支持 ~、绝对路径、相对当前目录），以及“上一级”
     void commitPathEdit();
     void navigateTo(const QString &target);
@@ -77,10 +89,26 @@ private:
     QToolBar *m_toolbar = nullptr;
     QLineEdit *m_pathEdit = nullptr;
     QLabel *m_status = nullptr;
+    QAction *m_cancelDownloadAction = nullptr;
     SftpModel *m_model = nullptr;
     SftpWorker *m_worker = nullptr;
     QHash<quint64, QString> m_openAfterDownload; // 双击预览下载的文件，下载完成后自动打开
     QHash<quint64, QString> m_refreshDirs;
+    // 批量下载：id → 单项状态，汇总出总进度；完成后清空
+    struct DownloadItem {
+        QString name;
+        qint64 total = 0; // 0 = 目录，大小未知
+        qint64 done = 0;
+        bool finished = false;
+        bool ok = true;
+        bool cancelled = false;
+    };
+    QHash<quint64, DownloadItem> m_downloads;
+    QString m_downloadTarget;
+    QString m_lastTransferError;
+    double m_lastSpeed = 0.0;
+    bool m_autoColumnWidths = false;
+    QByteArray m_headerState; // 列宽 / 显隐 / 排序指示，切标签时存下来再恢复
     // 拖拽/批量操作会短时间内产生很多次刷新，合并成一次
     QSet<QString> m_pendingRefreshPaths;
     QTimer m_refreshTimer;

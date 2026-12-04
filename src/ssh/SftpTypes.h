@@ -16,6 +16,18 @@ struct SftpEntry {
     qint64 size = 0;
     qint64 mtime = 0;
     quint32 mode = 0;
+    // SFTP v3 的 readdir 不强制回 uid/gid：没回的时候列为空，不拿 0 冒充 root
+    bool hasOwner = false;
+    quint32 uid = 0;
+    quint32 gid = 0;
+
+    QString typeText() const
+    {
+        if (isBrokenLink)
+            return QStringLiteral("断链");
+        const QString base = isDir ? QStringLiteral("目录") : QStringLiteral("文件");
+        return isSymlink ? QStringLiteral("链接→%1").arg(base) : base;
+    }
 
     QString permissionsText() const
     {
@@ -29,7 +41,9 @@ struct SftpEntry {
 
         QString text(kind);
         const char *symbols = "rwx";
-        for (int shift = 8; shift >= 0; shift -= 3) {
+        // 权限位从 bit8 起算：shift=6 对应 owner 的 rwx，shift 递减三组到 other。
+        // 原来从 8 起算会读到 setuid 位，显示成 d--xrwxrwx 这种错位结果。
+        for (int shift = 6; shift >= 0; shift -= 3) {
             for (int bit = 2; bit >= 0; --bit) {
                 const bool set = ((mode >> (shift + bit)) & 1u) != 0;
                 text.append(QLatin1Char(set ? symbols[2 - bit] : '-'));
@@ -38,6 +52,48 @@ struct SftpEntry {
         return text;
     }
 };
+
+// 表头排序规则：目录永远排在文件前面（MobaXterm / WinSCP 都是这个习惯），
+// 目录之间、文件之间再按点中的列比较。列序号和 SftpModel::Column 一一对应：
+// 0 名称、1 大小、2 类型、3 修改时间、4 权限、5 所有者、6 所属组。
+namespace sftpentry {
+
+inline bool less(const SftpEntry &a, const SftpEntry &b, int column, Qt::SortOrder order)
+{
+    if (a.isDir != b.isDir)
+        return a.isDir;
+
+    int cmp = 0;
+    switch (column) {
+    case 1: // 大小
+        cmp = a.size < b.size ? -1 : (a.size > b.size ? 1 : 0);
+        break;
+    case 2: // 类型
+        cmp = a.typeText().compare(b.typeText());
+        break;
+    case 3: // 修改时间
+        cmp = a.mtime < b.mtime ? -1 : (a.mtime > b.mtime ? 1 : 0);
+        break;
+    case 4: // 权限
+        cmp = a.permissionsText().compare(b.permissionsText());
+        break;
+    case 5: // 所有者
+        cmp = a.uid < b.uid ? -1 : (a.uid > b.uid ? 1 : 0);
+        break;
+    case 6: // 所属组
+        cmp = a.gid < b.gid ? -1 : (a.gid > b.gid ? 1 : 0);
+        break;
+    default: // 名称
+        cmp = a.name.compare(b.name, Qt::CaseInsensitive);
+        break;
+    }
+    if (cmp != 0)
+        return order == Qt::AscendingOrder ? cmp < 0 : cmp > 0;
+    // 主键相同按名字升序兜底：排序结果稳定，刷新后行号不会来回跳
+    return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+}
+
+} // namespace sftpentry
 
 // 远端路径是 POSIX 语义，绝不能用 QFileInfo 解析：Windows 上它会把文件名里的
 // 反斜杠当成分隔符（Linux 允许文件名含 '\'），还会把 "a:b" 当成盘符，

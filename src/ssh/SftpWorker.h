@@ -3,6 +3,7 @@
 #include <QAtomicInt>
 #include <QMutex>
 #include <QQueue>
+#include <QSet>
 #include <QString>
 #include <QThread>
 
@@ -30,6 +31,8 @@ public:
     ~SftpWorker() override;
 
     quint64 enqueue(Op op, const QString &path, const QString &path2 = QString());
+    // 取消一个请求：还没开始的直接跳过，正在下载的在下个数据块处中断
+    void cancel(quint64 id);
     void stop();
 
 signals:
@@ -39,6 +42,7 @@ signals:
     void progressed(quint64 id, qint64 done, qint64 total, double bytesPerSecond);
     void succeeded(quint64 id, const QString &message);
     void failedOp(quint64 id, const QString &message);
+    void cancelled(quint64 id, const QString &message);
 
 protected:
     void run() override;
@@ -52,12 +56,14 @@ private:
     };
 
     bool handleRequest(struct SftpHandle *sftp, const Request &request);
+    bool isCancelled(quint64 id);
+    bool takeCancelled(quint64 id);
     bool listDir(struct SftpHandle *sftp, const Request &request);
     SftpEntryList listEntries(struct SftpHandle *sftp, const QString &path, QString *error);
     bool statIsDir(struct SftpHandle *sftp, const QString &path, bool *isDir);
     bool pathIsLink(struct SftpHandle *sftp, const QString &path, bool *isLink);
     bool downloadRecursive(struct SftpHandle *sftp, const QString &remote, const QString &local,
-                           const Request &request, QString *error, int depth = 0);
+                           const Request &request, QString *error, bool *cancelled, int depth = 0);
     bool removeRecursive(struct SftpHandle *sftp, const QString &path, QString *error);
     bool downloadFile(struct SftpHandle *sftp, const Request &request);
     bool uploadFile(struct SftpHandle *sftp, const Request &request);
@@ -70,6 +76,7 @@ private:
     SshParams m_params;
     QMutex m_mutex;
     QQueue<Request> m_requests;
+    QSet<quint64> m_cancelled; // 受 m_mutex 保护
     quint64 m_nextId = 1;
     QAtomicInt m_stopRequested{0};
 };

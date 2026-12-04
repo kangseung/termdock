@@ -8,6 +8,7 @@
 #include <QFileIconProvider>
 #include <QPainter>
 #include <QStyle>
+#include <algorithm>
 
 namespace termdock {
 
@@ -153,14 +154,19 @@ void SftpModel::applyListing(const QString &path, const SftpEntryList &entries)
 {
     const bool probeOnly = m_prefetchPaths.remove(path);
     const QVector<Node *> nodes = m_pending.take(path);
+    // 插入前先按当前表头排序，否则展开/刷新后新一层的顺序会跟已展开的兄弟目录不一致
+    SftpEntryList sorted = entries;
+    std::stable_sort(sorted.begin(), sorted.end(), [this](const SftpEntry &a, const SftpEntry &b) {
+        return sftpentry::less(a, b, m_sortColumn, m_sortOrder);
+    });
     for (Node *node : nodes) {
         node->loading = false;
         node->fetched = true;
         const QModelIndex parentIndex = indexForNode(node);
-        if (!entries.isEmpty()) {
-            beginInsertRows(parentIndex, 0, int(entries.size()) - 1);
-            node->children.reserve(entries.size());
-            for (const SftpEntry &entry : entries) {
+        if (!sorted.isEmpty()) {
+            beginInsertRows(parentIndex, 0, int(sorted.size()) - 1);
+            node->children.reserve(sorted.size());
+            for (const SftpEntry &entry : sorted) {
                 Node *child = new Node();
                 child->entry = entry;
                 child->parent = node;
@@ -174,7 +180,7 @@ void SftpModel::applyListing(const QString &path, const SftpEntryList &entries)
     // 记住哪些目录是空的：刷新后重新插进来的节点还没加载，靠这个集合照样不画箭头
     if (nodes.isEmpty())
         return;
-    if (entries.isEmpty())
+    if (sorted.isEmpty())
         m_emptyDirs.insert(path);
     else
         m_emptyDirs.remove(path);
@@ -183,6 +189,52 @@ void SftpModel::applyListing(const QString &path, const SftpEntryList &entries)
     // 列完之后顺带问一下它直接子目录的内容，好知道哪些是空的（空目录不该画箭头）
     for (Node *node : nodes)
         probeChildDirs(node);
+}
+
+void SftpModel::collectNodes(Node *node, QVector<Node *> *out) const
+{
+    if (!node)
+        return;
+    out->append(node);
+    for (Node *child : node->children)
+        collectNodes(child, out);
+}
+
+void SftpModel::sortNode(Node *node)
+{
+    std::stable_sort(node->children.begin(), node->children.end(),
+                     [this](const Node *a, const Node *b) {
+                         return sftpentry::less(a->entry, b->entry, m_sortColumn, m_sortOrder);
+                     });
+}
+
+void SftpModel::setSort(int column, Qt::SortOrder order)
+{
+    if (column < 0 || column >= ColumnCount)
+        return;
+    if (column == m_sortColumn && order == m_sortOrder)
+        return;
+    m_sortColumn = column;
+    m_sortOrder = order;
+    if (!m_root)
+        return;
+
+    emit layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+    QVector<Node *> nodes;
+    collectNodes(m_root, &nodes);
+    for (Node *node : nodes)
+        sortNode(node);
+    // 行号变了，展开状态和当前项靠 persistent index 跟着节点走；
+    // 不重建索引的话，点击表头排序会把用户刚展开的目录全收回去
+    const QModelIndexList oldIndexes = persistentIndexList();
+    QModelIndexList newIndexes;
+    newIndexes.reserve(oldIndexes.size());
+    for (const QModelIndex &old : oldIndexes) {
+        const QModelIndex base = indexForNode(nodeFromIndex(old));
+        newIndexes.append(base.isValid() ? base.siblingAtColumn(old.column()) : old);
+    }
+    changePersistentIndexList(oldIndexes, newIndexes);
+    emit layoutChanged({}, QAbstractItemModel::VerticalSortHint);
 }
 
 void SftpModel::probeChildren(const QModelIndex &parent)
@@ -299,12 +351,18 @@ QVariant SftpModel::data(const QModelIndex &index, int role) const
             return entry.name;
         case SizeColumn:
             return formatSize(entry.size, entry.isDir);
+        case TypeColumn:
+            return entry.typeText();
         case ModifiedColumn:
             if (entry.mtime <= 0)
                 return QString();
             return QDateTime::fromSecsSinceEpoch(entry.mtime).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         case ModeColumn:
             return entry.permissionsText();
+        case OwnerColumn:
+            return entry.hasOwner ? QString::number(entry.uid) : QString();
+        case GroupColumn:
+            return entry.hasOwner ? QString::number(entry.gid) : QString();
         default:
             break;
         }
@@ -319,7 +377,8 @@ QVariant SftpModel::data(const QModelIndex &index, int role) const
             return QBrush(Theme::instance().mutedText());
         return QVariant();
     case Qt::TextAlignmentRole:
-        if (index.column() == SizeColumn)
+        if (index.column() == SizeColumn || index.column() == OwnerColumn
+            || index.column() == GroupColumn)
             return QVariant(int(Qt::AlignRight | Qt::AlignVCenter));
         return QVariant(int(Qt::AlignLeft | Qt::AlignVCenter));
     case Qt::ToolTipRole: {
@@ -330,8 +389,11 @@ QVariant SftpModel::data(const QModelIndex &index, int role) const
             else
                 kind = QStringLiteral("符号链接 → %1").arg(kind);
         }
-        return QStringLiteral("%1\n%2\n权限 %3\n大小 %4 字节")
-            .arg(entry.path, kind, entry.permissionsText(), QString::number(entry.size));
+        const QString owner = entry.hasOwner
+            ? QStringLiteral("%1:%2").arg(entry.uid).arg(entry.gid)
+            : QStringLiteral("未知（服务端未返回 uid/gid）");
+        return QStringLiteral("%1\n%2\n权限 %3\n大小 %4 字节\nuid:gid %5")
+            .arg(entry.path, kind, entry.permissionsText(), QString::number(entry.size), owner);
     }
     default:
         return QVariant();
@@ -347,10 +409,16 @@ QVariant SftpModel::headerData(int section, Qt::Orientation orientation, int rol
         return QStringLiteral("名称");
     case SizeColumn:
         return QStringLiteral("大小");
+    case TypeColumn:
+        return QStringLiteral("类型");
     case ModifiedColumn:
         return QStringLiteral("修改时间");
     case ModeColumn:
         return QStringLiteral("权限");
+    case OwnerColumn:
+        return QStringLiteral("所有者");
+    case GroupColumn:
+        return QStringLiteral("所属组");
     default:
         return QVariant();
     }
@@ -410,6 +478,12 @@ bool SftpModel::isDirIndex(const QModelIndex &index) const
 {
     const Node *node = nodeFromIndex(index);
     return node && node->entry.isDir;
+}
+
+SftpEntry SftpModel::entryForIndex(const QModelIndex &index) const
+{
+    const Node *node = nodeFromIndex(index);
+    return node ? node->entry : SftpEntry();
 }
 
 void SftpModel::collectPath(Node *node, const QString &path, QVector<Node *> *out) const

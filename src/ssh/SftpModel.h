@@ -18,8 +18,11 @@ public:
     enum Column {
         NameColumn = 0,
         SizeColumn,
+        TypeColumn,
         ModifiedColumn,
         ModeColumn,
+        OwnerColumn,
+        GroupColumn,
         ColumnCount,
     };
 
@@ -34,7 +37,13 @@ public:
     QString pathForIndex(const QModelIndex &index) const;
     QString nameForIndex(const QModelIndex &index) const;
     bool isDirIndex(const QModelIndex &index) const;
+    SftpEntry entryForIndex(const QModelIndex &index) const;
     QModelIndex indexForPath(const QString &path) const;
+
+    // 表头点击排序：目录恒在前，具体比较规则见 sftpentry::less()
+    void setSort(int column, Qt::SortOrder order);
+    int sortColumn() const { return m_sortColumn; }
+    Qt::SortOrder sortOrder() const { return m_sortOrder; }
 
     // 展开某个目录时调用：探一下它直接子目录的内容（只一层，已探过的不重复）
     void probeChildren(const QModelIndex &parent);
@@ -71,6 +80,8 @@ private:
     QModelIndex indexForNode(const Node *node) const;
     void clearChildren(Node *node);
     void deleteNode(Node *node);
+    void sortNode(Node *node);
+    void collectNodes(Node *node, QVector<Node *> *out) const;
     // prefetch = true 时为“探路”请求：结果照样存进节点，但不再继续往下探
     void requestListing(Node *node, bool prefetch = false);
     void probeChildDirs(Node *node);
@@ -78,6 +89,8 @@ private:
 
     Node *m_root = nullptr;
     QString m_loginHome;
+    int m_sortColumn = NameColumn;
+    Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
     QHash<QString, QVector<Node *>> m_pending;
     QSet<QString> m_prefetchPaths;
     QSet<QString> m_probedDirs;  // 已经探过路的目录，避免重复探测

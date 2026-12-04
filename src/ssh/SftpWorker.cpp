@@ -76,6 +76,25 @@ quint64 SftpWorker::enqueue(Op op, const QString &path, const QString &path2)
     return request.id;
 }
 
+void SftpWorker::cancel(quint64 id)
+{
+    QMutexLocker locker(&m_mutex);
+    m_cancelled.insert(id);
+}
+
+bool SftpWorker::isCancelled(quint64 id)
+{
+    QMutexLocker locker(&m_mutex);
+    return m_cancelled.contains(id);
+}
+
+// 请求出队时消费一次取消标记：已经排队的请求不再执行，也不用等它跑完
+bool SftpWorker::takeCancelled(quint64 id)
+{
+    QMutexLocker locker(&m_mutex);
+    return m_cancelled.remove(id) > 0;
+}
+
 void SftpWorker::stop()
 {
     m_stopRequested.storeRelease(1);
@@ -133,7 +152,13 @@ void SftpWorker::run()
             msleep(20);
             continue;
         }
+        // 点了「取消」的请求：还没开始就直接跳过，别让用户等它把整队列跑完
+        if (takeCancelled(request.id)) {
+            emit cancelled(request.id, QStringLiteral("已取消 %1").arg(request.path));
+            continue;
+        }
         handleRequest(&handle, request);
+        takeCancelled(request.id); // 清理没人消费的取消标记
     }
 
     libssh2_sftp_shutdown(handle.sftp);
@@ -198,6 +223,12 @@ SftpEntryList SftpWorker::listEntries(SftpHandle *sftp, const QString &path, QSt
             entry.size = qint64(attributes.filesize);
         if (attributes.flags & LIBSSH2_SFTP_ATTR_ACMODTIME)
             entry.mtime = qint64(attributes.mtime);
+        // 服务端可能不回 uid/gid（SFTP v3 允许），界面上就显示空，不拿 0 冒充 root
+        if (attributes.flags & LIBSSH2_SFTP_ATTR_UIDGID) {
+            entry.hasOwner = true;
+            entry.uid = quint32(attributes.uid);
+            entry.gid = quint32(attributes.gid);
+        }
         entries.append(entry);
     }
     libssh2_sftp_close_handle(dir);
@@ -291,12 +322,23 @@ bool SftpWorker::downloadFile(SftpHandle *sftp, const Request &request)
     }
     if (isDir) {
         QString error;
-        if (!downloadRecursive(sftp, request.path, request.path2, request, &error)) {
+        bool wasCancelled = false;
+        if (!downloadRecursive(sftp, request.path, request.path2, request, &error, &wasCancelled)) {
+            if (wasCancelled) {
+                emit cancelled(request.id,
+                               QStringLiteral("已取消下载目录 %1（已下载的文件保留）").arg(request.path));
+                return false;
+            }
             emit failedOp(request.id, QStringLiteral("下载目录 %1 失败：%2").arg(request.path, error));
             return false;
         }
         emit succeeded(request.id, QStringLiteral("已下载目录 %1 → %2").arg(request.path, request.path2));
         return true;
+    }
+
+    if (isCancelled(request.id)) {
+        emit cancelled(request.id, QStringLiteral("已取消下载 %1").arg(request.path));
+        return false;
     }
 
     const QByteArray remotePath = request.path.toUtf8();
@@ -327,7 +369,12 @@ bool SftpWorker::downloadFile(SftpHandle *sftp, const Request &request)
     ProgressMeter meter;
     meter.start();
     bool ok = true;
+    bool aborted = false;
     while (true) {
+        if (isCancelled(request.id)) {
+            aborted = true;
+            break;
+        }
         const ssize_t got = libssh2_sftp_read(file, buffer.data(), size_t(buffer.size()));
         if (got == 0)
             break;
@@ -348,6 +395,12 @@ bool SftpWorker::downloadFile(SftpHandle *sftp, const Request &request)
     libssh2_sftp_close_handle(file);
     local.close();
 
+    if (aborted) {
+        // 半截文件留着会被当成下载完成，取消时直接删掉
+        QFile::remove(info.absoluteFilePath());
+        emit cancelled(request.id, QStringLiteral("已取消下载 %1").arg(request.path));
+        return false;
+    }
     if (!ok) {
         emit failedOp(request.id, QStringLiteral("下载 %1 失败：%2").arg(request.path, sftpError(sftp)));
         return false;
@@ -358,7 +411,7 @@ bool SftpWorker::downloadFile(SftpHandle *sftp, const Request &request)
 }
 
 bool SftpWorker::downloadRecursive(SftpHandle *sftp, const QString &remote, const QString &local,
-                                   const Request &request, QString *error, int depth)
+                                   const Request &request, QString *error, bool *cancelled, int depth)
 {
     // 软链目录会被当成目录往下走，遇到 "链接指回上层" 的环就会无限递归
     if (depth > 64) {
@@ -366,6 +419,10 @@ bool SftpWorker::downloadRecursive(SftpHandle *sftp, const QString &remote, cons
         return false;
     }
     QDir().mkpath(local);
+    if (isCancelled(request.id)) {
+        *cancelled = true;
+        return false;
+    }
     QString listError;
     const SftpEntryList entries = listEntries(sftp, remote, &listError);
     if (!listError.isEmpty()) {
@@ -375,7 +432,7 @@ bool SftpWorker::downloadRecursive(SftpHandle *sftp, const QString &remote, cons
     for (const SftpEntry &entry : entries) {
         const QString localChild = local + QLatin1Char('/') + entry.name;
         if (entry.isDir) {
-            if (!downloadRecursive(sftp, entry.path, localChild, request, error, depth + 1))
+            if (!downloadRecursive(sftp, entry.path, localChild, request, error, cancelled, depth + 1))
                 return false;
             continue;
         }
@@ -399,7 +456,12 @@ bool SftpWorker::downloadRecursive(SftpHandle *sftp, const QString &remote, cons
         ProgressMeter meter;
         meter.start();
         bool ok = true;
+        bool aborted = false;
         while (true) {
+            if (isCancelled(request.id)) {
+                aborted = true;
+                break;
+            }
             const ssize_t got = libssh2_sftp_read(file, buffer.data(), size_t(buffer.size()));
             if (got == 0)
                 break;
@@ -415,6 +477,11 @@ bool SftpWorker::downloadRecursive(SftpHandle *sftp, const QString &remote, cons
         }
         libssh2_sftp_close_handle(file);
         localFile.close();
+        if (aborted) {
+            QFile::remove(localChild); // 半截文件不留在本地
+            *cancelled = true;
+            return false;
+        }
         if (!ok) {
             *error = sftpError(sftp);
             return false;

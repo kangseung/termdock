@@ -408,6 +408,63 @@ void testRemotePathSemantics()
           remotepath::normalize(QStringLiteral("/home//alice/./x/../y")));
 }
 
+// ---------------- SFTP 条目类型 / 表头排序 ----------------
+
+SftpEntry makeSftpEntry(const QString &name, bool isDir, qint64 size, qint64 mtime)
+{
+    SftpEntry entry;
+    entry.name = name;
+    entry.path = QStringLiteral("/home/u/") + name;
+    entry.isDir = isDir;
+    entry.size = size;
+    entry.mtime = mtime;
+    return entry;
+}
+
+void testSftpEntrySemantics()
+{
+    const SftpEntry file = makeSftpEntry(QStringLiteral("a.txt"), false, 10, 100);
+    check(file.typeText() == QStringLiteral("文件"), "普通文件类型文本", file.typeText());
+    const SftpEntry dir = makeSftpEntry(QStringLiteral("sub"), true, 0, 100);
+    check(dir.typeText() == QStringLiteral("目录"), "目录类型文本", dir.typeText());
+
+    SftpEntry link = makeSftpEntry(QStringLiteral("link"), false, 0, 100);
+    link.isSymlink = true;
+    check(link.typeText() == QStringLiteral("链接→文件"), "符号链接类型文本", link.typeText());
+    link.isBrokenLink = true;
+    check(link.typeText() == QStringLiteral("断链"), "断链类型文本", link.typeText());
+
+    // 列号对应 SftpModel::Column：0 名称、1 大小、2 类型、3 修改时间
+    const SftpEntry small = makeSftpEntry(QStringLiteral("b.txt"), false, 10, 200);
+    const SftpEntry big = makeSftpEntry(QStringLiteral("a.txt"), false, 50, 100);
+    const SftpEntry folder = makeSftpEntry(QStringLiteral("zdir"), true, 999, 300);
+    check(sftpentry::less(folder, big, 1, Qt::AscendingOrder), "按大小升序时目录仍排最前");
+    check(sftpentry::less(folder, big, 1, Qt::DescendingOrder), "按大小降序时目录也排最前");
+    check(sftpentry::less(small, big, 1, Qt::AscendingOrder), "大小升序：10 在 50 前");
+    check(sftpentry::less(big, small, 1, Qt::DescendingOrder), "大小降序：50 在 10 前");
+    check(sftpentry::less(big, small, 3, Qt::AscendingOrder), "修改时间升序：100 在 200 前");
+    check(sftpentry::less(small, big, 3, Qt::DescendingOrder), "修改时间降序：200 在 100 前");
+
+    // 名字比较忽略大小写；主键相同时固定按名字升序，刷新后行序不会来回跳
+    const SftpEntry upper = makeSftpEntry(QStringLiteral("B.txt"), false, 10, 100);
+    check(sftpentry::less(big, upper, 0, Qt::AscendingOrder), "名称升序忽略大小写：a 在 B 前");
+    check(!sftpentry::less(upper, big, 0, Qt::AscendingOrder), "名称升序：B 不在 a 前");
+    const SftpEntry tieA = makeSftpEntry(QStringLiteral("aaa.txt"), false, 10, 100);
+    check(sftpentry::less(tieA, small, 1, Qt::DescendingOrder), "大小相同按名字升序兜底");
+
+    // 权限字符串：位序从 owner 的 rwx 起算，别把 setuid 位读成 r
+    SftpEntry perm = makeSftpEntry(QStringLiteral("p.txt"), false, 0, 0);
+    perm.mode = 0x81A4; // 0100644
+    check(perm.permissionsText() == QStringLiteral("-rw-r--r--"), "文件权限字符串",
+          perm.permissionsText());
+    perm.mode = 0x41ED; // 040755
+    check(perm.permissionsText() == QStringLiteral("drwxr-xr-x"), "目录权限字符串",
+          perm.permissionsText());
+    perm.mode = 0xA1FF; // 0120777
+    check(perm.permissionsText() == QStringLiteral("lrwxrwxrwx"), "链接权限字符串",
+          perm.permissionsText());
+}
+
 // ---------------- 数据目录规则 ----------------
 
 // main() 里设的沙箱目录：testDataDirRules 临时改覆盖后必须恢复成它，
@@ -492,6 +549,9 @@ int main(int argc, char **argv)
 
     std::printf("== 远端 POSIX 路径\n");
     testRemotePathSemantics();
+
+    std::printf("== SFTP 条目语义\n");
+    testSftpEntrySemantics();
 
     std::printf("== 数据目录规则\n");
     testDataDirRules();

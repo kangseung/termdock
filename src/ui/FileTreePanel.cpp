@@ -78,6 +78,10 @@ void FileTreePanel::setupUi()
     });
     m_toolbar->addAction(QStringLiteral("刷新"), this, &FileTreePanel::refreshCurrent);
     m_toolbar->addAction(QStringLiteral("上传"), this, &FileTreePanel::uploadFiles);
+    m_cancelDownloadAction = m_toolbar->addAction(QStringLiteral("取消下载"), this,
+                                                  &FileTreePanel::cancelDownloads);
+    m_cancelDownloadAction->setEnabled(false);
+    m_cancelDownloadAction->setToolTip(QStringLiteral("停止当前批量下载：正在传的文件会被中断，半截文件会删掉"));
 
     // 路径栏可以直接改：回车跳到 ~ / 绝对路径 / 相对当前目录（比如打 /mnt 回车）
     m_pathEdit = new QLineEdit(this);
@@ -97,11 +101,30 @@ void FileTreePanel::setupUi()
     // 两个动作叠加的结果是展开后立刻被收回去（双击永远打不开文件夹）
     m_view->setExpandsOnDoubleClick(false);
     m_view->setAlternatingRowColors(false);
-    m_view->setSelectionMode(QAbstractItemView::SingleSelection);
+    // Ctrl/Shift 多选：批量下载、批量删除都靠它
+    m_view->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_view->setContextMenuPolicy(Qt::CustomContextMenu);
+    // 表头：可点击排序、可拖动列宽；双击分隔线按内容自适应是 Qt 内建行为
     m_view->header()->setStretchLastSection(false);
+    m_view->header()->setSectionsClickable(true);
+    m_view->header()->setSortIndicatorShown(true);
+    m_view->header()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_view->header(), &QHeaderView::sectionClicked, this, [this](int section) {
+        if (!m_model)
+            return;
+        // 点当前排序列就翻转方向，点别的列就从升序开始
+        Qt::SortOrder order = Qt::AscendingOrder;
+        if (section == m_model->sortColumn()) {
+            order = m_model->sortOrder() == Qt::AscendingOrder ? Qt::DescendingOrder
+                                                               : Qt::AscendingOrder;
+        }
+        m_model->setSort(section, order);
+        m_view->header()->setSortIndicator(section, order);
+    });
+    connect(m_view->header(), &QWidget::customContextMenuRequested, this,
+            &FileTreePanel::showHeaderMenu);
     // 拖拽上传：把本地文件/文件夹拖到树里（文件夹行 → 该文件夹，其他位置 → 当前目录）
     m_view->viewport()->setAcceptDrops(true);
     m_view->viewport()->installEventFilter(this);
@@ -146,15 +169,21 @@ void FileTreePanel::attach(SftpModel *model, SftpWorker *worker)
         connect(model, &QObject::destroyed, this,
                 [this, model]() { m_expandedByModel.remove(model); });
         // 必须在设置 model 之后再配列宽，否则 Qt 会因为 section 数为 0 而崩溃
-        // 面板窄的时候（小窗口/窗口被拉窄）名称列会被挤到看不见，留一个最小宽度
-        m_view->header()->setMinimumSectionSize(96);
-        m_view->header()->setSectionResizeMode(SftpModel::NameColumn, QHeaderView::Stretch);
-        m_view->header()->setSectionResizeMode(SftpModel::SizeColumn, QHeaderView::ResizeToContents);
-        m_view->header()->setSectionResizeMode(SftpModel::ModifiedColumn,
-                                              QHeaderView::ResizeToContents);
-        m_view->header()->setSectionResizeMode(SftpModel::ModeColumn, QHeaderView::ResizeToContents);
-        // 权限列在窄面板里最占地方、信息又能从悬停提示看到，默认收起来把宽度让给文件名
-        m_view->setColumnHidden(SftpModel::ModeColumn, true);
+        const bool restoreHeader = !m_headerState.isEmpty();
+        if (restoreHeader)
+            m_view->header()->restoreState(m_headerState); // 切回标签时别把用户拖好的列宽清掉
+        else
+            applyHeaderDefaults();
+        m_view->header()->setSortIndicator(m_model->sortColumn(), m_model->sortOrder());
+        // 目录列完后按内容自适应一次列宽；之后用户拖过就不该再被程序改回去
+        m_autoColumnWidths = !restoreHeader;
+        m_attached.append(connect(model, &QAbstractItemModel::rowsInserted, this,
+                                  [this](const QModelIndex &, int, int) {
+                                      if (!m_autoColumnWidths)
+                                          return;
+                                      m_autoColumnWidths = false;
+                                      applyAutoColumnWidths();
+                                  }));
         if (QItemSelectionModel *selection = m_view->selectionModel()) {
             m_attached.append(connect(selection, &QItemSelectionModel::currentChanged, this,
                                       [this](const QModelIndex &, const QModelIndex &) {
@@ -178,7 +207,16 @@ void FileTreePanel::attach(SftpModel *model, SftpWorker *worker)
     if (model && worker) {
         m_attached.append(connect(worker, &SftpWorker::progressed, this,
                                   [this](quint64 id, qint64 done, qint64 total, double speed) {
-                                      Q_UNUSED(id);
+                                      // 批量下载按 id 聚合成总进度；双击预览这类单文件传输照旧直显
+                                      const auto item = m_downloads.find(id);
+                                      if (item != m_downloads.end()) {
+                                          item->done = done;
+                                          if (total > 0)
+                                              item->total = total;
+                                          m_lastSpeed = speed;
+                                          updateTransferStatus();
+                                          return;
+                                      }
                                       QString text = QStringLiteral("传输中 %1").arg(formatBytes(done));
                                       if (total > 0)
                                           text += QStringLiteral(" / %1（%2%）")
@@ -193,6 +231,15 @@ void FileTreePanel::attach(SftpModel *model, SftpWorker *worker)
                                   }));
         m_attached.append(connect(worker, &SftpWorker::succeeded, this,
                                   [this](quint64 id, const QString &message) {
+                                      const auto item = m_downloads.find(id);
+                                      if (item != m_downloads.end()) {
+                                          item->finished = true;
+                                          item->ok = true;
+                                          if (item->total > 0)
+                                              item->done = item->total;
+                                          updateTransferStatus();
+                                          return;
+                                      }
                                       setStatus(message);
                                       const QString localPath = m_openAfterDownload.take(id);
                                       if (!localPath.isEmpty())
@@ -204,7 +251,28 @@ void FileTreePanel::attach(SftpModel *model, SftpWorker *worker)
                                           refreshDirPath(dirPath);
                                   }));
         m_attached.append(connect(worker, &SftpWorker::failedOp, this,
-                                  [this](quint64, const QString &message) { setStatus(message); }));
+                                  [this](quint64 id, const QString &message) {
+                                      auto item = m_downloads.find(id);
+                                      if (item != m_downloads.end()) {
+                                          item->finished = true;
+                                          item->ok = false;
+                                          m_lastTransferError = message;
+                                          updateTransferStatus();
+                                          return;
+                                      }
+                                      setStatus(message);
+                                  }));
+        m_attached.append(connect(worker, &SftpWorker::cancelled, this,
+                                  [this](quint64 id, const QString &message) {
+                                      auto item = m_downloads.find(id);
+                                      if (item == m_downloads.end()) {
+                                          setStatus(message);
+                                          return;
+                                      }
+                                      item->finished = true;
+                                      item->cancelled = true;
+                                      updateTransferStatus();
+                                  }));
         setStatus(QStringLiteral("正在加载目录…"));
     }
     updatePathLabel();
@@ -227,6 +295,10 @@ void FileTreePanel::detach()
     for (const QMetaObject::Connection &connection : m_attached)
         disconnect(connection);
     m_attached.clear();
+    // 只有真正挂过 model 才存：attach() 一进来就会先 detach()，那时空表头的
+    // 默认状态（7 列各 100px）会被当成“用户设置”存下来，默认列宽预设就永远失效
+    if (m_model && m_view->header())
+        m_headerState = m_view->header()->saveState(); // 列宽/显隐跟着面板走，切标签不丢
     m_view->setModel(nullptr);
     m_model = nullptr;
     m_worker = nullptr;
@@ -234,7 +306,14 @@ void FileTreePanel::detach()
     m_refreshDirs.clear();
     m_pendingRefreshPaths.clear();
     m_refreshTimer.stop();
+    // 切标签时旧 worker 还在传的话，别让新面板以为有下载在跑
+    m_downloads.clear();
+    m_lastSpeed = 0.0;
+    m_lastTransferError.clear();
+    if (m_cancelDownloadAction)
+        m_cancelDownloadAction->setEnabled(false);
     setStatus(QStringLiteral("未连接"));
+    m_status->setToolTip(QString());
     updatePathLabel();
 }
 
@@ -246,6 +325,35 @@ void FileTreePanel::setStatus(const QString &message)
 QModelIndex FileTreePanel::selectedIndex() const
 {
     return m_view->currentIndex();
+}
+
+QModelIndexList FileTreePanel::selectedRows() const
+{
+    if (!m_model || !m_view->selectionModel())
+        return QModelIndexList();
+    const QModelIndexList rows = m_view->selectionModel()->selectedRows(SftpModel::NameColumn);
+    if (rows.size() <= 1)
+        return rows;
+    // 同时选中父目录和它里面的文件时只保留父目录：否则删除会先删掉父项、再对已不存在的子项报错，
+    // 下载也会把同一份内容传两遍
+    QSet<QString> selected;
+    for (const QModelIndex &row : rows)
+        selected.insert(m_model->pathForIndex(row));
+    QModelIndexList unique;
+    for (const QModelIndex &row : rows) {
+        QString parent = remotepath::parent(m_model->pathForIndex(row));
+        bool nested = false;
+        while (!parent.isEmpty() && parent != QLatin1String("/") && parent != QLatin1String(".")) {
+            if (selected.contains(parent)) {
+                nested = true;
+                break;
+            }
+            parent = remotepath::parent(parent);
+        }
+        if (!nested)
+            unique.append(row);
+    }
+    return unique;
 }
 
 QModelIndex FileTreePanel::currentDirectoryIndex() const
@@ -573,45 +681,182 @@ void FileTreePanel::uploadFiles()
         setStatus(QStringLiteral("已加入 %1 个上传任务").arg(files.size()));
 }
 
+void FileTreePanel::applyHeaderDefaults()
+{
+    QHeaderView *header = m_view->header();
+    // 全部 Interactive：列宽交给用户拖；双击分隔线按内容自适应是 Qt 内建行为
+    header->setMinimumSectionSize(56);
+    const int widths[SftpModel::ColumnCount] = {156, 70, 68, 120, 92, 64, 64};
+    for (int column = 0; column < SftpModel::ColumnCount; ++column) {
+        header->setSectionResizeMode(column, QHeaderView::Interactive);
+        header->resizeSection(column, widths[column]);
+    }
+    // 面板默认只有 380px：默认露出 名称/大小/修改时间，其余在表头右键里勾出来
+    header->setSectionHidden(SftpModel::TypeColumn, true);
+    header->setSectionHidden(SftpModel::ModeColumn, true);
+    header->setSectionHidden(SftpModel::OwnerColumn, true);
+    header->setSectionHidden(SftpModel::GroupColumn, true);
+    header->setSortIndicator(m_model->sortColumn(), m_model->sortOrder());
+}
+
+void FileTreePanel::applyAutoColumnWidths()
+{
+    QHeaderView *header = m_view->header();
+    header->resizeSections(QHeaderView::ResizeToContents);
+    // 名称列吃掉剩余宽度，上限 360：面板拉宽时别让文件名把别的列顶到看不见
+    int others = 0;
+    for (int column = 0; column < SftpModel::ColumnCount; ++column) {
+        if (column == SftpModel::NameColumn || header->isSectionHidden(column))
+            continue;
+        others += header->sectionSize(column);
+    }
+    const int remaining = m_view->viewport()->width() - others - 8;
+    header->resizeSection(SftpModel::NameColumn,
+                          qBound(header->minimumSectionSize(), remaining, 360));
+}
+
 void FileTreePanel::downloadSelection()
 {
     if (!m_model || !m_worker)
         return;
-    const QModelIndex current = selectedIndex();
-    if (!current.isValid())
+    const QModelIndexList rows = selectedRows();
+    if (rows.isEmpty())
         return;
-    const QString remote = m_model->pathForIndex(current);
-    const bool isDir = m_model->isDirIndex(current);
+
+    // 多选时只问一次落地目录，所有选中项平铺进去（和 MobaXterm / WinSCP 一样）
+    const bool anyDir = rows.size() > 1 || m_model->isDirIndex(rows.first());
     const QString dir = QFileDialog::getExistingDirectory(
-        this, isDir ? QStringLiteral("下载整个文件夹到…") : QStringLiteral("下载到本地目录"),
+        this, anyDir ? QStringLiteral("下载到本地目录") : QStringLiteral("下载到本地目录"),
         QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
     if (dir.isEmpty())
         return;
-    const QString local = dir + QLatin1Char('/') + m_model->nameForIndex(current);
-    if (QFileInfo::exists(local)) {
-        // 覆盖本地已有内容前必须问一声，免得默默盖掉用户的东西
-        const auto answer = QMessageBox::question(
-            this, QStringLiteral("已存在同名%1").arg(isDir ? QStringLiteral("文件夹") : QStringLiteral("文件")),
-            isDir ? QStringLiteral("本地已有文件夹 %1，继续会覆盖里面同名的文件。\n确定继续吗？").arg(local)
-                  : QStringLiteral("本地已有文件 %1，确定覆盖吗？").arg(local),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (answer != QMessageBox::Yes)
+
+    // 覆盖检查也汇总成一次：别让用户为 10 个文件点 10 次弹框
+    QStringList conflicts;
+    for (const QModelIndex &row : rows) {
+        const QString name = m_model->nameForIndex(row);
+        if (QFileInfo::exists(dir + QLatin1Char('/') + name))
+            conflicts.append(name);
+    }
+    if (!conflicts.isEmpty()) {
+        const QString detail = conflicts.size() == 1
+            ? QStringLiteral("本地已有同名文件/文件夹 %1，继续会覆盖其中同名内容。\n确定继续吗？")
+                  .arg(conflicts.first())
+            : QStringLiteral("本地已有 %1 个同名文件/文件夹：\n%2\n\n继续会覆盖其中同名内容，确定继续吗？")
+                  .arg(conflicts.size()).arg(conflicts.join(QLatin1Char('\n')));
+        if (QMessageBox::question(this, QStringLiteral("已存在同名项"), detail,
+                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)
+            != QMessageBox::Yes)
             return;
     }
+
     // 明确“下载到…”的请求只落地，不自动打开：以前这里也登记到 m_openAfterDownload，
     // 结果下载完就被 XDG 默认程序“打开”，系统弹“出于安全考虑不可执行此文件”
-    m_worker->enqueue(SftpWorker::Op::Download, remote, local);
-    setStatus(isDir ? QStringLiteral("正在递归下载 %1 …").arg(m_model->nameForIndex(current))
-                    : QStringLiteral("下载中…"));
+    for (const QModelIndex &row : rows) {
+        const SftpEntry entry = m_model->entryForIndex(row);
+        const QString local = dir + QLatin1Char('/') + entry.name;
+        const quint64 id = m_worker->enqueue(SftpWorker::Op::Download, entry.path, local);
+        DownloadItem item;
+        item.name = entry.name;
+        item.total = entry.isDir ? 0 : entry.size; // 目录大小未知，进度里按项数算
+        m_downloads.insert(id, item);
+    }
+    m_downloadTarget = dir;
+    m_lastTransferError.clear();
+    if (m_cancelDownloadAction)
+        m_cancelDownloadAction->setEnabled(true);
+    updateTransferStatus();
+}
+
+void FileTreePanel::updateTransferStatus()
+{
+    if (!m_cancelDownloadAction)
+        return;
+    if (m_downloads.isEmpty()) {
+        m_cancelDownloadAction->setEnabled(false);
+        return;
+    }
+
+    int finished = 0;
+    int failed = 0;
+    int cancelled = 0;
+    qint64 done = 0;
+    qint64 total = 0;
+    bool unknownTotal = false;
+    for (const DownloadItem &item : m_downloads) {
+        if (item.finished) {
+            ++finished;
+            if (item.cancelled)
+                ++cancelled;
+            else if (!item.ok)
+                ++failed;
+        }
+        if (item.total > 0)
+            total += item.total;
+        else
+            unknownTotal = true;
+        done += item.done;
+    }
+
+    const int count = int(m_downloads.size());
+    if (finished >= count) {
+        const QString target = m_downloadTarget;
+        m_downloads.clear();
+        m_cancelDownloadAction->setEnabled(false);
+        QString text = QStringLiteral("已下载 %1 项到 %2").arg(count).arg(target);
+        if (failed > 0)
+            text += QStringLiteral("，%1 项失败").arg(failed);
+        if (cancelled > 0)
+            text += QStringLiteral("，%1 项已取消").arg(cancelled);
+        if (failed > 0 && !m_lastTransferError.isEmpty())
+            text += QStringLiteral("（%1）").arg(m_lastTransferError);
+        setStatus(text);
+        m_status->setToolTip(failed > 0 ? m_lastTransferError : QString());
+        return;
+    }
+
+    QString text = QStringLiteral("下载中：已完成 %1/%2 项").arg(finished).arg(count);
+    if (unknownTotal) {
+        // 目录没列之前不知道总大小，只报已传输量，不编一个百分比出来
+        text += QStringLiteral(" · 已传输 %1").arg(formatBytes(done));
+    } else if (total > 0) {
+        text += QStringLiteral(" · 总体 %1 / %2（%3%）")
+                    .arg(formatBytes(done), formatBytes(total))
+                    .arg(int(done * 100 / total));
+    }
+    if (m_lastSpeed >= 1.0)
+        text += QStringLiteral(" · %1/s").arg(formatBytes(qint64(m_lastSpeed)));
+    setStatus(text);
+}
+
+void FileTreePanel::cancelDownloads()
+{
+    if (!m_worker)
+        return;
+    int pending = 0;
+    for (auto it = m_downloads.cbegin(); it != m_downloads.cend(); ++it) {
+        if (it.value().finished)
+            continue;
+        m_worker->cancel(it.key());
+        ++pending;
+    }
+    if (pending == 0)
+        return;
+    // 正在传的那个要等下个数据块才中断，先把按钮灰掉防止连点
+    if (m_cancelDownloadAction)
+        m_cancelDownloadAction->setEnabled(false);
+    setStatus(QStringLiteral("正在取消 %1 个下载任务…").arg(pending));
 }
 
 void FileTreePanel::renameSelection()
 {
     if (!m_model || !m_worker)
         return;
-    const QModelIndex current = selectedIndex();
-    if (!current.isValid())
+    // 改名一次只能改一个，多选时菜单项是灰的，这里再兜一层
+    const QModelIndexList rows = selectedRows();
+    if (rows.size() != 1)
         return;
+    const QModelIndex current = rows.first();
     const QString path = m_model->pathForIndex(current);
     bool ok = false;
     const QString newName = QInputDialog::getText(this, QStringLiteral("重命名"),
@@ -628,9 +873,22 @@ void FileTreePanel::removeSelection()
 {
     if (!m_model || !m_worker)
         return;
-    const QModelIndex current = selectedIndex();
-    if (!current.isValid())
+    const QModelIndexList rows = selectedRows();
+    if (rows.isEmpty())
         return;
+    if (rows.size() > 1) {
+        const auto answer = QMessageBox::question(
+            this, QStringLiteral("删除"),
+            QStringLiteral("确认删除选中的 %1 项？文件夹会连同里面全部内容一起递归删除，此操作不可撤销。")
+                .arg(rows.size()));
+        if (answer != QMessageBox::Yes)
+            return;
+        for (const QModelIndex &row : rows)
+            enqueueStructural(SftpWorker::Op::Remove, m_model->pathForIndex(row));
+        setStatus(QStringLiteral("正在删除 %1 项…").arg(rows.size()));
+        return;
+    }
+    const QModelIndex current = rows.first();
     const QString path = m_model->pathForIndex(current);
     const bool isDir = m_model->isDirIndex(current);
     const auto answer = QMessageBox::question(
@@ -666,11 +924,42 @@ void FileTreePanel::openSelection()
 
 void FileTreePanel::copyRemotePath()
 {
-    const QModelIndex current = selectedIndex();
-    if (!m_model || !current.isValid())
+    if (!m_model)
         return;
-    QApplication::clipboard()->setText(m_model->pathForIndex(current));
-    setStatus(QStringLiteral("已复制路径"));
+    const QModelIndexList rows = selectedRows();
+    if (rows.isEmpty())
+        return;
+    QStringList paths;
+    for (const QModelIndex &row : rows)
+        paths.append(m_model->pathForIndex(row));
+    QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
+    setStatus(paths.size() == 1 ? QStringLiteral("已复制路径")
+                                : QStringLiteral("已复制 %1 条路径").arg(paths.size()));
+}
+
+void FileTreePanel::showHeaderMenu(const QPoint &pos)
+{
+    if (!m_model)
+        return;
+    QHeaderView *header = m_view->header();
+    QMenu menu(this);
+    for (int column = 0; column < SftpModel::ColumnCount; ++column) {
+        const QString label =
+            m_model->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString();
+        QAction *action = menu.addAction(label);
+        action->setCheckable(true);
+        action->setChecked(!header->isSectionHidden(column));
+        // 名称列藏起来就完全看不出是什么了，不许藏
+        action->setEnabled(column != SftpModel::NameColumn);
+        connect(action, &QAction::toggled, this, [header, column](bool visible) {
+            header->setSectionHidden(column, !visible);
+        });
+    }
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("列宽自适应内容"), this, [this]() {
+        m_view->header()->resizeSections(QHeaderView::ResizeToContents);
+    });
+    menu.exec(header->mapToGlobal(pos));
 }
 
 void FileTreePanel::showContextMenu(const QPoint &pos)
@@ -678,23 +967,39 @@ void FileTreePanel::showContextMenu(const QPoint &pos)
     if (!m_model || !m_worker)
         return;
     const QModelIndex index = m_view->indexAt(pos);
-    if (index.isValid())
+    // 右键点在已选中的区里就保留整个多选；点在别的行上才改成单行，
+    // 否则用户辛苦 Ctrl 出来的一批会被右键清掉
+    if (index.isValid() && !m_view->selectionModel()->isSelected(index.siblingAtColumn(0)))
         m_view->setCurrentIndex(index);
 
-    const bool onEntry = index.isValid();
-    const bool isDir = onEntry && m_model->isDirIndex(index);
+    const QModelIndexList rows = selectedRows();
+    const bool onEntry = index.isValid() && !rows.isEmpty();
+    const bool single = rows.size() == 1;
+    const QModelIndex first = rows.isEmpty() ? QModelIndex() : rows.first();
+    const bool isDir = onEntry && m_model->isDirIndex(first);
 
     QMenu menu(this);
     if (onEntry) {
-        menu.addAction(isDir ? QStringLiteral("展开 / 收起") : QStringLiteral("打开（下载后预览）"),
-                       this, &FileTreePanel::openSelection);
-        menu.addAction(isDir ? QStringLiteral("下载整个文件夹…") : QStringLiteral("下载…"), this,
-                       &FileTreePanel::downloadSelection);
+        if (single) {
+            menu.addAction(isDir ? QStringLiteral("展开 / 收起") : QStringLiteral("打开（下载后预览）"),
+                           this, &FileTreePanel::openSelection);
+            menu.addAction(isDir ? QStringLiteral("下载整个文件夹…") : QStringLiteral("下载…"), this,
+                           &FileTreePanel::downloadSelection);
+        } else {
+            menu.addAction(QStringLiteral("下载选中的 %1 项…").arg(rows.size()), this,
+                           &FileTreePanel::downloadSelection);
+        }
         menu.addSeparator();
-        menu.addAction(QStringLiteral("重命名…"), this, &FileTreePanel::renameSelection);
-        menu.addAction(QStringLiteral("删除…"), this, &FileTreePanel::removeSelection);
+        QAction *rename = menu.addAction(QStringLiteral("重命名…"), this,
+                                         &FileTreePanel::renameSelection);
+        rename->setEnabled(single);
+        menu.addAction(single ? QStringLiteral("删除…")
+                              : QStringLiteral("删除选中的 %1 项…").arg(rows.size()),
+                       this, &FileTreePanel::removeSelection);
         menu.addSeparator();
-        menu.addAction(QStringLiteral("复制远程路径"), this, &FileTreePanel::copyRemotePath);
+        menu.addAction(single ? QStringLiteral("复制远程路径")
+                              : QStringLiteral("复制 %1 条远程路径").arg(rows.size()),
+                       this, &FileTreePanel::copyRemotePath);
         menu.addSeparator();
     }
     menu.addAction(QStringLiteral("新建文件夹…"), this, &FileTreePanel::makeDirectory);
